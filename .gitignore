@@ -1,1 +1,39 @@
+# Data (WESAD ~17 GB, never commit)
 data/
+*.pkl
+
+# Windows metadata (WSL downloads)
+*:Zone.Identifier
+*Zone.Identifier
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Outputs / models / experiment tracking
+outputs/
+models/
+mlruns/
+wandb/
+*.joblib
+*.h5
+*.pt
+
+# Editors / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Claude Code local settings
+.claude/settings.local.json
