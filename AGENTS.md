@@ -31,6 +31,18 @@ Comparaisons attendues : poitrine seule, poignet seul, poitrine + poignet, sur l
 - Métriques : **macro-F1** (prioritaire vu le déséquilibre) et accuracy, avec moyenne ± écart-type sur les 15 sujets. Analyser aussi les erreurs par sujet (ex. `S2`, `S17`).
 - Fixer les seeds pour que les résultats soient reproductibles.
 
+## Progression expérimentale & contrainte embarquée
+
+L'objectif pratique étant d'évaluer si une **montre** peut remplacer un capteur thoracique, il faut tenir compte des **capacités computationnelles limitées** d'un objet connecté. L'ajout de complexité suit donc un **ordre de coût computationnel croissant**, en mesurant à chaque palier non seulement le **macro-F1** et l'**accuracy**, mais aussi le **coût** (temps d'inférence par fenêtre, empreinte/taille du modèle, nombre de features et de capteurs) :
+
+1. **Palier 1 — Baseline légère (embarquable montre) :** features brutes + normalisation *train-only* + modèles simples par défaut (`Dummy`, `LogisticRegression`, `RandomForest`).
+2. **Palier 2 — Stratégies spécifiques aux capteurs (faible coût) :** calibrage par sujet (relatif à la baseline), lissage temporel des prédictions, *late fusion* poitrine/poignet.
+3. **Palier 3 — Modèles tabulaires spécialisés (coût modéré) :** `XGBoost` / `LightGBM` / `CatBoost` / `SVM RBF` tunés en *nested LOSO* (combinés aux meilleures stratégies du Palier 2).
+4. **Palier 4 — Modèles de fondation (coût élevé, borne supérieure / cloud-smartphone) :** `TabPFN v2` sur features tabulaires et/ou modèles pré-entraînés sur signaux bruts (`PaPaGei` pour BVP, `NormWear` / `Mantis` en *frozen embeddings + linear probe*).
+5. **Palier 5 — Sélection de features & ablations (transverse) :** rejeu des paliers précédents avec sélection dans la boucle LOSO et ablations capteur (`avec/sans ACC`, `sans BVP_HRV`, `top-k` features) afin de réduire encore le coût embarqué sans perte significative de macro-F1.
+
+**Emboîtement des itérations :** toutes les expériences s'appuient sur un socle commun (`src/evaluation.py`) qui encapsule la boucle LOSO 15 folds sans fuite, la mesure de latence/taille et l'export standardisé des métriques dans `outputs/results/`. Chaque itération réutilise ce socle en activant une couche supplémentaire (normalisation, post-traitement, modèle, sélection de features), ce qui permet une comparaison directe et un rejeu automatisé après sélection de features.
+
 ## Environnement
 
 - Python 3.12, géré avec `uv` : `uv sync` pour installer, `uv run jupyter lab` pour les notebooks, `uv add <pkg>` pour une dépendance.
