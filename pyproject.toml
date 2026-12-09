@@ -10,6 +10,7 @@ dependencies = [
     "scikit-learn>=1.9.1",
     "scipy>=1.18.1",
     "seaborn>=0.13.2",
+    "tabpfn>=10.3.0",
 ]
 
 [dependency-groups]
