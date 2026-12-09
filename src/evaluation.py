@@ -44,11 +44,18 @@ WESAD_SUBJECTS: tuple[str, ...] = (
 META_COLUMNS: tuple[str, ...] = ("subject", "t_start", "t_end", "label", "condition")
 
 TASK_3CLASS = "3class"
+TASK_4CLASS = "4class"
 TASK_BINARY = "binary"
-TaskName = Literal["3class", "binary"]
+TaskName = Literal["3class", "4class", "binary"]
 ModalityName = Literal["chest", "wrist", "chest+wrist"]
 
 CLASS_NAMES_3CLASS: dict[int, str] = {1: "baseline", 2: "stress", 3: "amusement"}
+CLASS_NAMES_4CLASS: dict[int, str] = {
+    1: "baseline",
+    2: "stress",
+    3: "amusement",
+    4: "meditation",
+}
 CLASS_NAMES_BINARY: dict[int, str] = {0: "non-stress", 1: "stress"}
 
 DEFAULT_SEED = 42
@@ -239,8 +246,9 @@ def load_dataset(
     ----------
     features_path : str | Path
         Chemin vers `features_w60_s30.csv` (ignoré si `df` est fourni).
-    task : {"3class", "binary"}
+    task : {"3class", "4class", "binary"}
         - `"3class"` : baseline (1) / stress (2) / amusement (3).
+        - `"4class"` : baseline (1) / stress (2) / amusement (3) / meditation (4).
         - `"binary"` : stress (1) vs non-stress (0, baseline + amusement,
           + meditation si `include_meditation=True`).
     modality : {"chest", "wrist", "chest+wrist"}
@@ -264,6 +272,17 @@ def load_dataset(
         y = subset["label"].to_numpy(dtype=int)
         class_labels = [1, 2, 3]
         class_names = dict(CLASS_NAMES_3CLASS)
+    elif task == TASK_4CLASS:
+        if include_meditation:
+            raise ValueError(
+                "include_meditation=True n'est valide que pour task='binary' "
+                "(en 4class, meditation est déjà une classe dédiée)."
+            )
+        valid_labels = [1, 2, 3, 4]
+        subset = data[data["label"].isin(valid_labels)].reset_index(drop=True)
+        y = subset["label"].to_numpy(dtype=int)
+        class_labels = [1, 2, 3, 4]
+        class_names = dict(CLASS_NAMES_4CLASS)
     elif task == TASK_BINARY:
         valid_labels = [1, 2, 3, 4] if include_meditation else [1, 2, 3]
         subset = data[data["label"].isin(valid_labels)].reset_index(drop=True)
@@ -271,7 +290,9 @@ def load_dataset(
         class_labels = [0, 1]
         class_names = dict(CLASS_NAMES_BINARY)
     else:
-        raise ValueError(f"Tâche invalide '{task}'. Attendu : '3class' ou 'binary'.")
+        raise ValueError(
+            f"Tâche invalide '{task}'. Attendu : '3class', '4class' ou 'binary'."
+        )
 
     selected_cols = select_feature_columns(
         subset.columns,
@@ -385,7 +406,7 @@ def evaluate_loso(
     if len(present_subjects) != 15:
         present_subjects = sorted(set(dataset.subjects))
 
-    stress_label = 2 if dataset.task == TASK_3CLASS else 1
+    stress_label = 1 if dataset.task == TASK_BINARY else 2
 
     per_subject_rows: list[dict[str, Any]] = []
     oof_chunks: list[pd.DataFrame] = []
