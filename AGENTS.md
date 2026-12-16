@@ -43,6 +43,21 @@ L'objectif pratique étant d'évaluer si une **montre** peut remplacer un capteu
 
 **Emboîtement des itérations :** toutes les expériences s'appuient sur un socle commun (`src/evaluation.py`) qui encapsule la boucle LOSO 15 folds sans fuite, la mesure de latence/taille et l'export standardisé des métriques dans `outputs/results/`. Chaque itération réutilise ce socle en activant une couche supplémentaire (normalisation, post-traitement, modèle, sélection de features), ce qui permet une comparaison directe et un rejeu automatisé après sélection de features.
 
+## Livrables & critères d'évaluation
+
+Projet réalisé en **groupe de 3**, évalué sur **4 critères** : méthodes appliquées, résultats et conclusions, présentation orale, rapport.
+
+- **Échéances :**
+  - **25.01.2027** : remise du **rapport** (PDF compilé depuis **Typst**, en français) et du **code source**.
+  - **27.01.2027** : **présentation orale de 15 minutes** (en français ; date à confirmer par le MSE).
+- **Structure attendue du rapport (5 pages, Typst) :**
+  1. **Page 1 :** titre, membres, école, cours, date + *Contexte général et objectifs du projet* (½ p.).
+  2. **Page 2 :** *Description de la base de données* (½ p.) + *Prétraitement & extraction de features* (½ p.).
+  3. **Page 3 :** *Techniques ML utilisées* (1 p.) — justification des choix, **paramètres des modèles** et **paramètres des algorithmes d'apprentissage**, et explication de leur **procédure de sélection**.
+  4. **Page 4 :** *Expériences et résultats* (1 p.) — **hypothèses explicites** et raisonnement expérimental, métriques d'évaluation et interprétation des résultats.
+  5. **Page 5 :** *Analyse et conclusions* (1 p.).
+- **Traçabilité code → rapport :** dans chaque notebook/expérience, formuler l'hypothèse testée avant l'exécution, consigner les hyperparamètres retenus et leur méthode de sélection (ex. grille *nested LOSO*), et sauvegarder des figures/tableaux synthétiques (PDF/SVG/PNG haute résolution) directement intégrables dans un rapport Typst de 5 pages et une présentation de 15 min.
+
 ## Environnement
 
 - Python 3.12, géré avec `uv` : `uv sync` pour installer, `uv run jupyter lab` pour les notebooks, `uv add <pkg>` pour une dépendance.
@@ -52,5 +67,5 @@ L'objectif pratique étant d'évaluer si une **montre** peut remplacer un capteu
 ## Conventions
 
 - Ne jamais committer `data/` ni de fichiers lourds (modèles, outputs).
-- Langue : français pour la doc, les notebooks et le rapport ; anglais pour les identifiants de code.
+- Langue : français pour la doc, les notebooks, le rapport (Typst) et la présentation ; anglais pour les identifiants de code.
 - **Qualité des notebooks :** suivre un raisonnement progressif (question → code/sortie → constat chiffré → suite) ; chaque affirmation doit être étayée par une sortie de code ou une figure exécutée ; exécuter les notebooks de bout en bout sans erreur ni section laissée à compléter.
