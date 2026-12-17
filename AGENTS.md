@@ -36,7 +36,7 @@ Comparaisons attendues : poitrine seule, poignet seul, poitrine + poignet, sur l
 
 L'objectif pratique étant d'évaluer si une **montre** peut remplacer un capteur thoracique, il faut tenir compte des **capacités computationnelles limitées** d'un objet connecté. L'ajout de complexité suit donc un **ordre de coût computationnel croissant**, en mesurant à chaque palier non seulement le **macro-F1** et l'**accuracy**, mais aussi le **coût** (temps d'inférence par fenêtre, empreinte/taille du modèle, nombre de features et de capteurs) :
 
-1. **Palier 1 — Baseline légère (embarquable montre) :** features brutes + normalisation *train-only* + modèles simples par défaut (`Dummy`, `LogisticRegression`, `RandomForest`).
+1. **Palier 1 — Baseline légère (embarquable montre) :** features brutes + normalisation *train-only* + modèles simples par défaut (`Dummy` majoritaire et aléatoire stratifié, `LogisticRegression`, `RandomForest`).
 2. **Palier 2 — Stratégies spécifiques aux capteurs (faible coût) :** calibrage par sujet (relatif à la baseline), lissage temporel des prédictions, *late fusion* poitrine/poignet.
 3. **Palier 3 — Modèles tabulaires spécialisés (coût modéré) :** `XGBoost` / `LightGBM` / `CatBoost` / `SVM RBF` tunés en *nested LOSO* (combinés aux meilleures stratégies du Palier 2).
 4. **Palier 4 — Modèles de fondation (coût élevé, borne supérieure / cloud-smartphone) :** `TabPFN v2` sur features tabulaires et/ou modèles pré-entraînés sur signaux bruts (`PaPaGei` pour BVP, `NormWear` / `Mantis` en *frozen embeddings + linear probe*).
