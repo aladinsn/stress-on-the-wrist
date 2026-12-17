@@ -1252,3 +1252,20 @@ def add_encoder_cost_to_result(
         "peak_vram_mb": peak_vram_mb,
     })
     return result
+
+
+# Ré-exports XAI, nested linear probe & traçabilité (définis dans src/foundation_xai.py)
+from src.foundation_xai import (  # noqa: E402, F401
+    NestedGroupLogisticRegression,
+    compute_loso_lr_ante_hoc_importance,
+    compute_loso_permutation_importance,
+    compute_mantis_channel_probe_norms,
+    feature_to_sensor,
+    get_nested_probe_coefs,
+    get_nested_probe_history,
+    make_nested_linear_probe,
+    save_figure_multiformat,
+    save_hyperparams_traceability,
+    summarize_nested_probe_stability,
+)
+
