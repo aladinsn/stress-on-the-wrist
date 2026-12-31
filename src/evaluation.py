@@ -15,6 +15,13 @@ Architecture composable en 4 couches (réutilisable des Paliers 1 à 5) :
    et de capteurs.
 4. **Export standardisé** (`save_results`, `results_to_summary_df`,
    `results_to_per_subject_df`) dans `outputs/results/`.
+
+Stratégies du Palier 2 (options composables, désactivées par défaut) :
+- calibrage par sujet relatif à la baseline : `normalizer=make_baseline_calibrator(...)`
+  avec `eval_mask=calibration_eval_mask(...)` ;
+- lissage temporel causal des probabilités : `smoothing=k` ou `smoothing=(1, 3, 5, 9)`
+  (k choisi par LOSO interne sur les sujets d'entraînement) ;
+- late fusion poitrine / poignet : estimateur `LateFusionClassifier`.
 """
 
 from __future__ import annotations
@@ -29,8 +36,9 @@ from typing import Any, Callable, Iterable, Literal, Sequence
 
 import numpy as np
 import pandas as pd
-from sklearn.base import BaseEstimator, clone
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import RobustScaler, StandardScaler
@@ -126,6 +134,9 @@ class LOSOResult:
     oof_predictions: pd.DataFrame
     confusion_matrix: np.ndarray
     extra_metadata: dict[str, Any] = field(default_factory=dict)
+    # Palier 2 : paramètres appris par fold et coefficients (XAI ante-hoc)
+    fold_params: pd.DataFrame = field(default_factory=pd.DataFrame)
+    coefficients: pd.DataFrame = field(default_factory=pd.DataFrame)
 
     def to_summary_dict(self) -> dict[str, Any]:
         """Convertit le résultat en une ligne de tableau comparatif."""
@@ -180,17 +191,7 @@ def select_feature_columns(
 ) -> list[str]:
     """Sélectionne les colonnes de features pour une modalité et d'éventuelles ablations.
 
-    Parameters
-    ----------
-    all_columns : Sequence[str]
-        Colonnes disponibles dans le DataFrame.
-    modality : {"chest", "wrist", "chest+wrist"}
-        Modalité cible.
-    feature_cols : Sequence[str] | None
-        Liste explicite de features (optionnelle, prioritaire avant filtrage capteurs).
-    exclude_sensors : Sequence[str] | None
-        Capteurs à exclure (ex. `["acc"]` pour exclure `chest_acc` et `wrist_acc`,
-        ou `["wrist_bvp"]` pour cibler un capteur précis).
+    `exclude_sensors` accepte `["acc"]` (les deux appareils) ou `["wrist_bvp"]`.
     """
     if modality == "chest":
         prefixes = ("chest_",)
@@ -242,25 +243,9 @@ def load_dataset(
 ) -> DatasetSplit:
     """Charge et filtre le tableau de features par tâche et par modalité.
 
-    Parameters
-    ----------
-    features_path : str | Path
-        Chemin vers `features_w60_s30.csv` (ignoré si `df` est fourni).
-    task : {"3class", "4class", "binary"}
-        - `"3class"` : baseline (1) / stress (2) / amusement (3).
-        - `"4class"` : baseline (1) / stress (2) / amusement (3) / meditation (4).
-        - `"binary"` : stress (1) vs non-stress (0, baseline + amusement,
-          + meditation si `include_meditation=True`).
-    modality : {"chest", "wrist", "chest+wrist"}
-        Modalité évaluée.
-    include_meditation : bool
-        Uniquement utilisé pour `task="binary"`. Par défaut `False`.
-    feature_cols : Sequence[str] | None
-        Sous-ensemble explicite de features (utile pour le Palier 5).
-    exclude_sensors : Sequence[str] | None
-        Capteurs à exclure pour les ablations (Palier 5).
-    df : pd.DataFrame | None
-        DataFrame déjà chargé en mémoire pour éviter les lectures répétées.
+    - `"3class"` : baseline (1) / stress (2) / amusement (3).
+    - `"4class"` : + meditation (4).
+    - `"binary"` : stress (1) vs non-stress (0 ; + meditation si `include_meditation`).
     """
     data = pd.read_csv(features_path) if df is None else df.copy()
 
@@ -319,6 +304,217 @@ def load_dataset(
 
 
 # ---------------------------------------------------------------------------
+# Palier 2 - Stratégie 1 : calibrage par sujet relatif à sa baseline
+# ---------------------------------------------------------------------------
+
+def calibration_masks(meta: pd.DataFrame, minutes: float) -> tuple[np.ndarray, np.ndarray]:
+    """Retourne `(fenêtres de calibrage, fenêtres évaluables)` pour chaque sujet.
+
+    Calibrage : fenêtres baseline entièrement contenues dans les `minutes` premières
+    minutes de baseline. Évaluables : fenêtres qui commencent après cette période
+    (aucun recouvrement avec le calibrage).
+    """
+    is_calib = np.zeros(len(meta), dtype=bool)
+    is_eval = np.zeros(len(meta), dtype=bool)
+    subjects = meta["subject"].to_numpy(dtype=str)
+    start = meta["t_start"].to_numpy(dtype=float)
+    end = meta["t_end"].to_numpy(dtype=float)
+    label = meta["label"].to_numpy(dtype=int)
+    for subject in np.unique(subjects):
+        rows = subjects == subject
+        baseline = rows & (label == 1)
+        if not baseline.any():
+            raise ValueError(f"Aucune fenêtre baseline pour {subject} : calibrage impossible.")
+        limit = start[baseline].min() + minutes * 60
+        is_calib |= baseline & (end <= limit)
+        is_eval |= rows & (start >= limit)
+    return is_calib, is_eval
+
+
+def calibration_eval_mask(meta: pd.DataFrame, minutes: float) -> np.ndarray:
+    """Fenêtres sur lesquelles mesurer les performances quand on calibre."""
+    return calibration_masks(meta, minutes)[1]
+
+
+def make_baseline_calibrator(method: str = "delta", minutes: float = 5.0) -> NormalizerFn:
+    """Construit un `normalizer` pour `evaluate_loso`.
+
+    Chaque sujet (train et test) est exprimé par rapport à SA période de calibrage :
+    - `"delta"`  : x - moyenne_calibrage (le scaler train-only du pipeline remet à l'échelle) ;
+    - `"zscore"` : (x - moyenne_calibrage) / écart-type_calibrage, avec un plancher égal à
+      la médiane des écarts-types des sujets de TRAIN (évite les divisions par ~0).
+    Aucune statistique d'un autre sujet de test n'est utilisée.
+    """
+    if method not in ("delta", "zscore"):
+        raise ValueError("method doit valoir 'delta' ou 'zscore'.")
+
+    def normalizer(X_train, meta_train, X_test, meta_test):
+        def subject_stats(X, meta):
+            is_calib = calibration_masks(meta, minutes)[0]
+            calib = X.loc[is_calib].groupby(meta.loc[is_calib, "subject"].to_numpy())
+            return calib.mean(), calib.std(ddof=1)
+
+        X_train = X_train.reset_index(drop=True)
+        X_test = X_test.reset_index(drop=True)
+        mean_tr, std_tr = subject_stats(X_train, meta_train)
+        fallback_mean = mean_tr.median()
+        floor = std_tr.median().replace(0, np.nan).fillna(1.0)
+
+        def transform(X, meta, mean, std):
+            subjects = meta["subject"].to_numpy()
+            center = mean.fillna(fallback_mean).loc[subjects].to_numpy(dtype=np.float64)
+            out = X.to_numpy(dtype=np.float64) - center
+            if method == "zscore":
+                scale = std.fillna(floor).clip(lower=floor, axis=1)
+                out = out / scale.loc[subjects].to_numpy(dtype=np.float64)
+            return out
+
+        train_out = transform(X_train, meta_train, mean_tr, std_tr)
+        mean_te, std_te = subject_stats(X_test, meta_test)
+        test_out = transform(X_test, meta_test, mean_te, std_te)
+
+        # Coût en ligne sur la montre : une soustraction (et une division) par fenêtre
+        x = X_test.to_numpy(dtype=np.float64)[0]
+        c = np.nan_to_num(mean_te.to_numpy(dtype=np.float64)[0])
+        t0 = time.perf_counter()
+        for _ in range(1000):
+            z = x - c
+            if method == "zscore":
+                z = z / 1.5
+        normalizer.ms_per_window = (time.perf_counter() - t0) * 1000.0 / 1000
+        # Mémoire : moyenne (et écart-type) stockés en float64
+        normalizer.extra_kb = X_test.shape[1] * 8 * (2 if method == "zscore" else 1) / 1024.0
+        return train_out, test_out
+
+    normalizer.__name__ = f"calib_{method}_{minutes:g}min"
+    return normalizer
+
+
+# ---------------------------------------------------------------------------
+# Palier 2 - Stratégie 2 : lissage temporel causal
+# ---------------------------------------------------------------------------
+
+def smooth_probabilities(
+    proba: np.ndarray, meta: pd.DataFrame, k: int, step_sec: int = 30
+) -> np.ndarray:
+    """Moyenne les probabilités de la fenêtre courante et des `k-1` précédentes.
+
+    Causal (aucune fenêtre future). L'historique repart à zéro à chaque changement de
+    sujet ou trou temporel. `meta` doit être trié par sujet puis par `t_start`.
+    """
+    subjects = meta["subject"].to_numpy(dtype=str)
+    start = meta["t_start"].to_numpy(dtype=float)
+    out = np.empty_like(proba)
+    run_start = 0
+    for i in range(len(proba)):
+        if i and (subjects[i] != subjects[i - 1] or start[i] - start[i - 1] != step_sec):
+            run_start = i
+        out[i] = proba[max(run_start, i - k + 1) : i + 1].mean(axis=0)
+    return out
+
+
+def _mean_subject_f1(y, pred, subjects, labels) -> float:
+    return float(np.mean([
+        f1_score(y[subjects == s], pred[subjects == s], labels=labels,
+                 average="macro", zero_division=0)
+        for s in np.unique(subjects)
+    ]))
+
+
+# ---------------------------------------------------------------------------
+# Palier 2 - Stratégie 3 : late fusion poitrine / poignet
+# ---------------------------------------------------------------------------
+
+class LateFusionClassifier(ClassifierMixin, BaseEstimator):
+    """Un spécialiste poitrine + un spécialiste poignet, fusionnés sur les probabilités.
+
+    - `rule="mean"`     : w_chest = w_wrist = 0.5 (aucun paramètre appris) ;
+    - `rule="weighted"` : w_chest choisi sur une grille par LOSO interne ;
+    - `rule="stacking"` : régression logistique entraînée sur les probabilités
+      out-of-fold du LOSO interne.
+    Seuls les sujets passés à `fit` (train) sont utilisés.
+    """
+
+    requires_groups = True
+
+    def __init__(self, base_estimator=None, chest_idx=(), wrist_idx=(),
+                 rule="weighted", weight_step=0.05):
+        self.base_estimator = base_estimator
+        self.chest_idx = chest_idx
+        self.wrist_idx = wrist_idx
+        self.rule = rule
+        self.weight_step = weight_step
+
+    def fit(self, X, y, groups=None, eval_mask=None):
+        if self.rule not in ("mean", "weighted", "stacking"):
+            raise ValueError(f"Règle de fusion inconnue : {self.rule}")
+        self.classes_ = np.unique(y)
+        self.n_features_in_ = X.shape[1]
+        chest, wrist = list(self.chest_idx), list(self.wrist_idx)
+        self.w_chest_ = 0.5
+        self.meta_model_ = None
+
+        if self.rule != "mean":
+            if groups is None:
+                raise ValueError("`groups` est requis pour apprendre la fusion.")
+            oof_c = np.zeros((len(y), len(self.classes_)))
+            oof_w = np.zeros_like(oof_c)
+            for subject in np.unique(groups):
+                val = groups == subject
+                for cols, oof in ((chest, oof_c), (wrist, oof_w)):
+                    m = clone(self.base_estimator).fit(X[~val][:, cols], y[~val])
+                    oof[val] = m.predict_proba(X[val][:, cols])
+            mask = np.ones(len(y), bool) if eval_mask is None else eval_mask
+
+            if self.rule == "weighted":
+                grid = np.round(np.arange(0, 1 + 1e-9, self.weight_step), 3)
+                # À score égal, on préfère le poids le plus proche de 0.5
+                grid = sorted(grid, key=lambda w: abs(w - 0.5))
+                scores = [
+                    _mean_subject_f1(
+                        y[mask],
+                        self.classes_[(w * oof_c + (1 - w) * oof_w)[mask].argmax(1)],
+                        groups[mask], self.classes_,
+                    )
+                    for w in grid
+                ]
+                self.w_chest_ = float(grid[int(np.argmax(scores))])
+            else:
+                Z = np.hstack([oof_c, oof_w])
+                self.meta_model_ = LogisticRegression(max_iter=1000).fit(Z[mask], y[mask])
+                n = len(self.classes_)
+                a = np.abs(self.meta_model_.coef_)
+                # Part relative de la poitrine dans les coefficients du méta-modèle
+                self.w_chest_ = float(a[:, :n].sum() / a.sum())
+
+        self.chest_model_ = clone(self.base_estimator).fit(X[:, chest], y)
+        self.wrist_model_ = clone(self.base_estimator).fit(X[:, wrist], y)
+        return self
+
+    def predict_proba(self, X):
+        pc = self.chest_model_.predict_proba(X[:, list(self.chest_idx)])
+        pw = self.wrist_model_.predict_proba(X[:, list(self.wrist_idx)])
+        if self.meta_model_ is not None:
+            return self.meta_model_.predict_proba(np.hstack([pc, pw]))
+        return self.w_chest_ * pc + (1 - self.w_chest_) * pw
+
+    def predict(self, X):
+        return self.classes_[self.predict_proba(X).argmax(axis=1)]
+
+
+def make_late_fusion(dataset: DatasetSplit, base_estimator: BaseEstimator,
+                     rule: str = "weighted") -> LateFusionClassifier:
+    """Construit la late fusion à partir des colonnes d'un dataset `chest+wrist`."""
+    idx = {
+        d: tuple(i for i, c in enumerate(dataset.feature_cols) if c.startswith(f"{d}_"))
+        for d in ("chest", "wrist")
+    }
+    if not idx["chest"] or not idx["wrist"]:
+        raise ValueError("La late fusion exige modality='chest+wrist'.")
+    return LateFusionClassifier(base_estimator, idx["chest"], idx["wrist"], rule=rule)
+
+
+# ---------------------------------------------------------------------------
 # Couches 2 & 3 : Boucle LOSO 15 folds sans fuite, métriques et coût
 # ---------------------------------------------------------------------------
 
@@ -366,6 +562,58 @@ def _measure_inference_ms_per_window(
     return y_pred, ms_per_window
 
 
+def _fit_pipeline(pipe: Pipeline, X, y, groups, eval_mask) -> Pipeline:
+    """`fit` en transmettant les sujets aux estimateurs qui font un LOSO interne."""
+    if getattr(pipe.named_steps["model"], "requires_groups", False):
+        return pipe.fit(X, y, model__groups=groups, model__eval_mask=eval_mask)
+    return pipe.fit(X, y)
+
+
+def _select_smoothing(pipe, X, y, meta, eval_mask, candidates, labels) -> int:
+    """Choisit la taille de lissage par LOSO interne sur les sujets d'entraînement."""
+    groups = meta["subject"].to_numpy(dtype=str)
+    classes = np.unique(y)
+    proba = np.zeros((len(y), len(classes)))
+    for subject in np.unique(groups):
+        val = groups == subject
+        inner = _fit_pipeline(clone(pipe), X[~val], y[~val], groups[~val], eval_mask[~val])
+        proba[val] = inner.predict_proba(X[val])
+    meta_eval = meta.loc[eval_mask]
+    scores = [
+        _mean_subject_f1(
+            y[eval_mask],
+            classes[smooth_probabilities(proba[eval_mask], meta_eval, k).argmax(1)],
+            groups[eval_mask], labels,
+        )
+        for k in candidates
+    ]
+    # À score égal, argmax garde le premier candidat (le plus petit délai)
+    return int(candidates[int(np.argmax(scores))])
+
+
+def _linear_coefficients(model, dataset: DatasetSplit, subject: str) -> list[dict]:
+    """Coefficients d'un modèle linéaire (ou de ses deux spécialistes)."""
+    if isinstance(model, LateFusionClassifier):
+        parts = [("chest", model.chest_model_, model.chest_idx),
+                 ("wrist", model.wrist_model_, model.wrist_idx)]
+    else:
+        parts = [("single", model, range(len(dataset.feature_cols)))]
+    rows = []
+    for part, m, idx in parts:
+        if not hasattr(m, "coef_"):
+            continue
+        # En binaire, coef_ n'a qu'une ligne : elle concerne la classe positive (stress)
+        classes = m.classes_ if m.coef_.shape[0] > 1 else m.classes_[-1:]
+        for cls, coefs in zip(classes, m.coef_):
+            for i, value in zip(idx, coefs):
+                rows.append({
+                    "subject": subject, "part": part,
+                    "class": dataset.class_names[int(cls)],
+                    "feature": dataset.feature_cols[i], "coef": float(value),
+                })
+    return rows
+
+
 def evaluate_loso(
     dataset: DatasetSplit,
     estimator: BaseEstimator,
@@ -376,6 +624,8 @@ def evaluate_loso(
     feature_selector: BaseEstimator | None = None,
     normalizer: NormalizerFn | None = None,
     postprocessor: PostprocessorFn | None = None,
+    smoothing: int | Sequence[int] | None = None,
+    eval_mask: np.ndarray | None = None,
     tier: str = "palier_1",
     experiment: str = "baseline_loso",
     seed: int = DEFAULT_SEED,
@@ -387,8 +637,11 @@ def evaluate_loso(
     À chaque fold (1 sujet en test, 14 sujets en train) :
     - L'imputation (médiane par défaut), la normalisation et la sélection de features
       sont fittées strictement sur les 14 sujets d'entraînement.
-    - Si `normalizer` est fourni (ex. calibrage relatif à la baseline au Palier 2),
+    - Si `normalizer` est fourni (ex. calibrage relatif à la baseline),
       il est appelé avant le pipeline sklearn sur `(X_train, meta_train, X_test, meta_test)`.
+    - `smoothing` : entier (taille fixe) ou liste de candidats (choix par LOSO interne).
+    - `eval_mask` : fenêtres sur lesquelles les métriques sont calculées (aucune ligne
+      n'est supprimée de l'entraînement).
     - Le temps d'inférence par fenêtre et la taille sérialisée du pipeline sont mesurés.
     """
     np.random.seed(seed)
@@ -407,9 +660,15 @@ def evaluate_loso(
         present_subjects = sorted(set(dataset.subjects))
 
     stress_label = 1 if dataset.task == TASK_BINARY else 2
+    full_mask = (
+        np.ones(len(dataset.y), dtype=bool) if eval_mask is None
+        else np.asarray(eval_mask, dtype=bool)
+    )
 
     per_subject_rows: list[dict[str, Any]] = []
     oof_chunks: list[pd.DataFrame] = []
+    fold_param_rows: list[dict[str, Any]] = []
+    coef_rows: list[dict[str, Any]] = []
     n_features_selected_list: list[int] = []
     inference_ms_list: list[float] = []
     fit_time_s_list: list[float] = []
@@ -425,6 +684,8 @@ def evaluate_loso(
         y_test = dataset.y[test_mask]
         meta_train = dataset.meta.loc[train_mask].reset_index(drop=True)
         meta_test = dataset.meta.loc[test_mask].reset_index(drop=True)
+        train_eval = full_mask[train_mask]
+        test_eval = full_mask[test_mask]
 
         if normalizer is not None:
             X_train_arr, X_test_arr = normalizer(X_train_df, meta_train, X_test_df, meta_test)
@@ -442,7 +703,15 @@ def evaluate_loso(
         pipe = Pipeline(steps)
 
         t_fit0 = time.perf_counter()
-        pipe.fit(X_train_arr, y_train)
+        k = 1
+        if smoothing is not None:
+            if isinstance(smoothing, int):
+                k = smoothing
+            else:
+                k = _select_smoothing(pipe, X_train_arr, y_train, meta_train,
+                                      train_eval, list(smoothing), dataset.class_labels)
+        _fit_pipeline(pipe, X_train_arr, y_train,
+                      meta_train["subject"].to_numpy(dtype=str), train_eval)
         fit_time_s = time.perf_counter() - t_fit0
 
         y_pred, ms_per_window = _measure_inference_ms_per_window(
@@ -456,11 +725,35 @@ def evaluate_loso(
             except Exception:
                 y_proba = None
 
+        # À partir d'ici, on ne garde que les fenêtres évaluées
+        y_test, y_pred = y_test[test_eval], y_pred[test_eval]
+        meta_test = meta_test.loc[test_eval].reset_index(drop=True)
+        if y_proba is not None:
+            y_proba = y_proba[test_eval]
+
+        if k > 1:
+            t0 = time.perf_counter()
+            y_proba = smooth_probabilities(y_proba, meta_test, k)
+            y_pred = pipe.classes_[y_proba.argmax(axis=1)]
+            ms_per_window += (time.perf_counter() - t0) * 1000.0 / len(y_test)
+
         if postprocessor is not None:
             y_pred = postprocessor(y_pred, y_proba, meta_test)
 
         model_size_kb = len(pickle.dumps(pipe)) / 1024.0
+        if normalizer is not None:
+            ms_per_window += getattr(normalizer, "ms_per_window", 0.0)
+            model_size_kb += getattr(normalizer, "extra_kb", 0.0)
         n_selected = _count_selected_features(pipe, X_train_arr.shape[1])
+
+        model = pipe.named_steps["model"]
+        params: dict[str, Any] = {"subject": subject, "smoothing_k": k}
+        if isinstance(model, LateFusionClassifier):
+            params.update(fusion_rule=model.rule, w_chest=model.w_chest_,
+                          w_wrist=1 - model.w_chest_)
+        fold_param_rows.append(params)
+        if feature_selector is None:
+            coef_rows.extend(_linear_coefficients(model, dataset, subject))
 
         subj_macro_f1 = float(
             f1_score(
@@ -566,6 +859,8 @@ def evaluate_loso(
         oof_predictions=oof_all,
         confusion_matrix=cm,
         extra_metadata=dict(extra_metadata or {}),
+        fold_params=pd.DataFrame(fold_param_rows),
+        coefficients=pd.DataFrame(coef_rows),
     )
 
 
